@@ -1,0 +1,29 @@
+pcdet:
+  ros__parameters:
+    # SECOND detector (same weights), but tracker uses BEV-distance association
+    # with a far-range-appropriate association radius.
+    config_file: "cfgs/kitti_models/second_KN.yaml"
+    model_file: "checkpoints/second_KN.pth"
+    allow_memory_fractioning: False
+    allow_score_thresholding: True
+    num_features: 4
+    device_id: 0
+    device_memory_fraction: 6.0
+    threshold_array: [1.0, 0.3, 1.0]   # [Car, Pedestrian, Cyclist]
+    tracker_min_hits: 2
+    tracker_frame_rate: 10.0
+    tracker_low_score_threshold: 0.1
+    tracker_match_threshold: 0.95
+    tracker_second_match_threshold: 0.98
+    tracker_unconfirmed_match_threshold: 0.90
+    tracker_max_lost_sec: 1.5
+    tracker_mahalanobis_gate: 16.27
+    tracker_bev_distance_gate: 1.75     # association radius (m) for distance cost
+    tracker_lost_velocity_decay: 0.95
+    tracker_velocity_weight: 0.2
+    tracker_lost_in_second: true
+    tracker_relink_sec: 2.0
+    tracker_relink_radius: 2.0
+    tracker_velocity_smoothing_sec: 1.0
+    tracker_far_range_start: 40.0
+    tracker_far_high_threshold: 0.20

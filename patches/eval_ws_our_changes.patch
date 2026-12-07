@@ -1,0 +1,693 @@
+diff --git a/src/pcdet_ros2/pcdet_ros2/nn_3d.py b/src/pcdet_ros2/pcdet_ros2/nn_3d.py
+index 8829d84..3dc26e6 100644
+--- a/src/pcdet_ros2/pcdet_ros2/nn_3d.py
++++ b/src/pcdet_ros2/pcdet_ros2/nn_3d.py
+@@ -150,6 +150,30 @@ class Track:
+         self.tracklet_len = 0
+         self.hit_streak = 0
+         self.missed_time = 0.0
++        self.pos_history = []           # [(t, x, y, z)] of MATCHED positions
++
++    def record_position(self, timestamp, keep_sec=2.0):
++        x, y, z = self.tlwhdy[:3]
++        self.pos_history.append((float(timestamp), float(x), float(y), float(z)))
++        cutoff = float(timestamp) - keep_sec
++        while self.pos_history and self.pos_history[0][0] < cutoff:
++            self.pos_history.pop(0)
++
++    def smoothed_velocity(self, window_sec):
++        """Displacement velocity over ~window_sec of matched positions."""
++        if len(self.pos_history) < 2:
++            return self.velocity
++        t_now = self.pos_history[-1][0]
++        base = self.pos_history[0]
++        for entry in self.pos_history:
++            if t_now - entry[0] <= window_sec:
++                base = entry
++                break
++        span = t_now - base[0]
++        if span < 0.15:                 # too short a lever arm -> fall back
++            return self.velocity
++        now = self.pos_history[-1]
++        return tuple((now[i + 1] - base[i + 1]) / span for i in range(3))
+ 
+     @classmethod
+     def next_id(cls):
+@@ -242,7 +266,62 @@ class BYTETracker:
+         mahalanobis_gate=16.27,
+         bev_distance_gate=8.0,
+         lost_velocity_decay=0.95,
++        association='iou',
++        association_velocity_weight=0.0,
++        coast_output_sec=0.0,
++        lost_in_second=False,
++        relink_sec=0.0,
++        relink_radius=2.0,
++        velocity_smoothing_sec=0.0,
++        far_range_start=0.0,
++        far_high_threshold=0.0,
++        association_size_weight=0.0,
+     ):
++        # 'iou': original 3D-IoU+motion cost. 'bev_distance': pure BEV centre
++        # distance cost -- at long range boxes barely overlap so IoU association
++        # starves; distance association recovers recall (far-range eval 5f).
++        # association_velocity_weight > 0 blends in a velocity-direction
++        # consistency term: when people cross within the association radius,
++        # a detection that would require the track to reverse direction is
++        # penalised, reducing identity swaps between crossing pedestrians.
++        if association not in ('iou', 'bev_distance'):
++            raise ValueError("association must be 'iou' or 'bev_distance'")
++        self.association = association
++        self.association_velocity_weight = float(association_velocity_weight)
++        if not 0.0 <= self.association_velocity_weight < 1.0:
++            raise ValueError('association_velocity_weight must be in [0, 1)')
++        # coast_output_sec > 0: also output recently-lost tracks at their
++        # Kalman-predicted position for up to this long.  Fills short gaps
++        # when a pedestrian is occluded by another one crossing in front
++        # (dominant at ~55 m where people often align in bearing).
++        self.coast_output_sec = float(coast_output_sec)
++        # lost_in_second: let LOST tracks compete for low-score detections in
++        # ByteTrack's second association.  A pedestrian re-emerging from
++        # occlusion is usually re-detected at low score first; without this the
++        # lost track cannot revive and a duplicate identity is born later.
++        self.lost_in_second = bool(lost_in_second)
++        # relink_sec > 0: remember removed tracks for this long and, when a new
++        # track would be born near a removed track's extrapolated position,
++        # inherit its identity instead (tracklet stitching; no coast output).
++        self.relink_sec = float(relink_sec)
++        self.relink_radius = float(relink_radius)
++        self.recent_removed = []          # [(track, removed_timestamp)]
++        # velocity_smoothing_sec > 0: published velocity = displacement of
++        # matched positions over this window instead of the instantaneous KF
++        # velocity (position jitter ~0.5 m at 55 m makes the latter noisy).
++        self.velocity_smoothing_sec = float(velocity_smoothing_sec)
++        # Range-adaptive detection threshold: beyond far_range_start (m) the
++        # per-class high/new-track threshold is lowered to far_high_threshold.
++        # A pedestrian at ~55 m returns only a handful of points, so the
++        # detector's confidence is systematically lower there than near by --
++        # this is score calibration (1 parameter), not retraining.
++        self.far_range_start = float(far_range_start)
++        self.far_high_threshold = float(far_high_threshold)
++        # association_size_weight > 0 adds a box-height signature term to the
++        # distance cost: people differ in height (measured 1.55-1.94 m here),
++        # so |dz_det - dz_track| helps keep identities apart when two
++        # pedestrians cross inside the association radius. LiDAR-only.
++        self.association_size_weight = float(association_size_weight)
+         self.tracked_tracks = []
+         self.lost_tracks = []
+         self.removed_tracks = []
+@@ -279,11 +358,18 @@ class BYTETracker:
+         self.kalman_filter.set_dt(filter_dt)
+         return elapsed_dt
+ 
+-    def _high_threshold(self, object_class):
++    def _high_threshold(self, object_class, detection=None):
+         index = int(round(float(object_class))) - 1
+         if 0 <= index < len(self.class_score_thresholds):
+-            return float(self.class_score_thresholds[index])
+-        return self.high_score_threshold
++            threshold = float(self.class_score_thresholds[index])
++        else:
++            threshold = self.high_score_threshold
++        if (detection is not None and self.far_range_start > 0.0
++                and self.far_high_threshold > 0.0):
++            xy = detection._tlwhdy[:2]
++            if float(np.hypot(xy[0], xy[1])) >= self.far_range_start:
++                threshold = min(threshold, self.far_high_threshold)
++        return threshold
+ 
+     def update(self, boxes, scores, object_classes, timestamp=None):
+         self.frame_id += 1
+@@ -296,18 +382,18 @@ class BYTETracker:
+             if np.isfinite(detection.score)
+             and detection.score >= min(
+                 self.low_score_threshold,
+-                self._high_threshold(detection.cls),
++                self._high_threshold(detection.cls, detection),
+             )
+             and np.all(np.isfinite(detection._tlwhdy))
+             and np.all(detection._tlwhdy[3:6] > 0.0)
+         ]
+         high_detections = [
+             detection for detection in detections
+-            if detection.score >= self._high_threshold(detection.cls)
++            if detection.score >= self._high_threshold(detection.cls, detection)
+         ]
+         low_detections = [
+             detection for detection in detections
+-            if detection.score < self._high_threshold(detection.cls)
++            if detection.score < self._high_threshold(detection.cls, detection)
+         ]
+ 
+         unconfirmed = [track for track in self.tracked_tracks if not track.is_activated]
+@@ -329,22 +415,30 @@ class BYTETracker:
+                 track.re_activate(detection, self.frame_id)
+                 refound.append(track)
+ 
+-        remaining_tracked = [
+-            track_pool[index] for index in unmatched_pool
+-            if track_pool[index].state == State.Tracked
+-        ]
++        if self.lost_in_second:
++            remaining_tracked = [track_pool[index] for index in unmatched_pool]
++        else:
++            remaining_tracked = [
++                track_pool[index] for index in unmatched_pool
++                if track_pool[index].state == State.Tracked
++            ]
+         second_matches, unmatched_tracked, _ = self.linear_assignment(
+             self.get_dists(remaining_tracked, low_detections),
+             self.second_match_threshold,
+         )
+         for track_index, detection_index in second_matches:
+             track = remaining_tracked[track_index]
+-            track.update(low_detections[detection_index], self.frame_id)
+-            activated.append(track)
++            if track.state == State.Tracked:
++                track.update(low_detections[detection_index], self.frame_id)
++                activated.append(track)
++            else:                       # revive a lost track on a low-score det
++                track.re_activate(low_detections[detection_index], self.frame_id)
++                refound.append(track)
+         for track_index in unmatched_tracked:
+             track = remaining_tracked[track_index]
+-            track.mark_lost(dt)
+-            newly_lost.append(track)
++            if track.state == State.Tracked:
++                track.mark_lost(dt)
++                newly_lost.append(track)
+ 
+         remaining_high = [high_detections[index] for index in unmatched_high]
+         unconfirmed_matches, unmatched_unconfirmed, unmatched_remaining = (
+@@ -364,6 +458,10 @@ class BYTETracker:
+ 
+         for detection_index in unmatched_remaining:
+             track = remaining_high[detection_index]
++            relinked = self._try_relink(track)
++            if relinked is not None:
++                refound.append(relinked)
++                continue
+             track.activate(
+                 self.kalman_filter,
+                 self.frame_id,
+@@ -375,6 +473,13 @@ class BYTETracker:
+             if track.missed_time > self.max_time_lost:
+                 track.mark_removed()
+                 removed.append(track)
++        if self.relink_sec > 0.0 and self.last_timestamp is not None:
++            now = self.last_timestamp
++            self.recent_removed.extend(
++                (track, now) for track in removed if track.is_activated)
++            self.recent_removed = [
++                (track, when) for track, when in self.recent_removed
++                if now - when <= self.relink_sec]
+ 
+         self.tracked_tracks = [
+             track for track in self.tracked_tracks if track.state == State.Tracked
+@@ -388,21 +493,88 @@ class BYTETracker:
+         self.tracked_tracks, self.lost_tracks = self.remove_duplicate_stracks(
+             self.tracked_tracks, self.lost_tracks
+         )
++        if self.velocity_smoothing_sec > 0.0 and self.last_timestamp is not None:
++            keep = max(2.0, self.velocity_smoothing_sec + 0.5)
++            for track in activated:
++                track.record_position(self.last_timestamp, keep)
++            for track in refound:
++                track.record_position(self.last_timestamp, keep)
+         return self._outputs()
+ 
++    def _try_relink(self, detection):
++        """Inherit a recently-removed track's identity for a would-be birth."""
++        if self.relink_sec <= 0.0 or not self.recent_removed \
++                or self.last_timestamp is None:
++            return None
++        now = self.last_timestamp
++        dxy = np.asarray(detection._tlwhdy[:2], dtype=np.float64)
++        best = None
++        best_dist = self.relink_radius
++        det_dz = float(detection._tlwhdy[5])
++        for entry in self.recent_removed:
++            track, when = entry
++            if int(round(float(track.cls))) != int(round(float(detection.cls))):
++                continue
++            if (self.association_size_weight > 0.0
++                    and abs(float(track.tlwhdy[5]) - det_dz) > 0.35):
++                continue              # height signature mismatch -> not same person
++            elapsed = now - when
++            vel = (np.asarray(track.mean[7:9], dtype=np.float64)
++                   if track.mean is not None else np.zeros(2))
++            pred = np.asarray(track.tlwhdy[:2], dtype=np.float64) + vel * elapsed
++            dist = float(np.linalg.norm(dxy - pred))
++            if dist < best_dist:
++                best_dist = dist
++                best = entry
++        if best is None:
++            return None
++        track, _ = best
++        self.recent_removed.remove(best)
++        # fresh KF state at the new measurement, but keep identity (and a
++        # decayed memory of the old velocity, which helps the speed estimate)
++        old_vel = (track.mean[7:10].copy() if track.mean is not None else None)
++        track.mean, track.covariance = self.kalman_filter.initiate(
++            detection._tlwhdy)
++        if old_vel is not None:
++            track.mean[7:10] = 0.5 * old_vel
++        track.kalman_filter = self.kalman_filter
++        track.state = State.Tracked
++        track.is_activated = True
++        track.frame_id = self.frame_id
++        track.missed_time = 0.0
++        track.hit_streak = 1
++        track.score = detection.score
++        track.cls = detection.cls
++        track.idx = detection.idx
++        return track
++
+     def _outputs(self):
+         outputs = []
+-        for track in self.tracked_tracks:
+-            if not track.is_activated or track.state != State.Tracked:
+-                continue
++
++        def emit(track):
+             x, y, z, dx, dy, dz, yaw = track.tlwhdy
+-            vx, vy, vz = track.velocity
++            if (self.velocity_smoothing_sec > 0.0
++                    and getattr(track, 'pos_history', None)):
++                vx, vy, vz = track.smoothed_velocity(
++                    self.velocity_smoothing_sec)
++            else:
++                vx, vy, vz = track.velocity
+             outputs.append([
+                 x - dx / 2.0, y - dy / 2.0, z - dz / 2.0,
+                 x + dx / 2.0, y + dy / 2.0, z + dz / 2.0,
+                 track.track_id, track.score, track.cls, track.idx,
+                 vx, vy, vz, yaw,
+             ])
++
++        for track in self.tracked_tracks:
++            if not track.is_activated or track.state != State.Tracked:
++                continue
++            emit(track)
++        if self.coast_output_sec > 0.0:
++            for track in self.lost_tracks:
++                if (track.is_activated
++                        and track.missed_time <= self.coast_output_sec):
++                    emit(track)       # Kalman-predicted position (coasting)
+         return np.asarray(outputs, dtype=np.float32).reshape(-1, 14)
+ 
+     @staticmethod
+@@ -415,6 +587,8 @@ class BYTETracker:
+     def get_dists(self, tracks, detections):
+         if not tracks or not detections:
+             return np.empty((len(tracks), len(detections)), dtype=np.float32)
++        if self.association == 'bev_distance':
++            return self._bev_distance_dists(tracks, detections)
+         iou_cost = iou_distance_3d(tracks, detections)
+         detection_measurements = np.asarray([det.tlwhdy for det in detections])
+         score_cost = 1.0 - np.asarray([det.score for det in detections])[None, :]
+@@ -454,6 +628,48 @@ class BYTETracker:
+             cost[row, invalid] = 1e6
+         return cost
+ 
++    def _bev_distance_dists(self, tracks, detections):
++        """BEV centre-distance cost normalised by the association radius.
++
++        Pairs beyond the radius or of another class are forbidden.  IoU and
++        the Mahalanobis gate are intentionally unused: at ~50 m detector boxes
++        jitter by ~1 m and rarely overlap, so IoU association starves tracks.
++        """
++        radius = self.bev_distance_gate if self.bev_distance_gate > 0.0 else 2.5
++        vel_w = self.association_velocity_weight
++        size_w = self.association_size_weight
++        det_xy = np.asarray([det.tlwhdy[:2] for det in detections],
++                            dtype=np.float64)
++        det_dz = np.asarray([det.tlwhdy[5] for det in detections],
++                            dtype=np.float64)
++        det_cls = np.asarray([int(round(float(det.cls))) for det in detections])
++        cost = np.empty((len(tracks), len(detections)), dtype=np.float32)
++        for row, track in enumerate(tracks):
++            txy = np.asarray(track.tlwhdy[:2], dtype=np.float64)
++            offset = det_xy - txy[None, :]
++            dist = np.linalg.norm(offset, axis=1)
++            row_cost = np.minimum(dist / radius, 1.0).astype(np.float32)
++            if vel_w > 0.0 and getattr(track, 'mean', None) is not None:
++                vel = np.asarray(track.mean[7:9], dtype=np.float64)
++                speed = np.linalg.norm(vel)
++                if speed > 0.3:            # direction is meaningful only when moving
++                    denom = np.maximum(dist, 1e-6) * speed
++                    cos_sim = (offset @ vel) / denom
++                    mismatch = 0.5 * (1.0 - np.clip(cos_sim, -1.0, 1.0))
++                    # near-zero offsets carry no direction information
++                    mismatch[dist < 0.2] = 0.0
++                    row_cost = ((1.0 - vel_w) * row_cost
++                                + vel_w * mismatch.astype(np.float32))
++            if size_w > 0.0:
++                trk_dz = float(track.tlwhdy[5])
++                dz_cost = np.minimum(np.abs(det_dz - trk_dz) / 0.6, 1.0)
++                row_cost = ((1.0 - size_w) * row_cost
++                            + size_w * dz_cost.astype(np.float32))
++            forbid = (det_cls != int(round(float(track.cls)))) | (dist > radius)
++            row_cost[forbid] = 1e6
++            cost[row] = row_cost
++        return cost
++
+     def multi_predict(self, tracks, elapsed_dt=None):
+         for track in tracks:
+             track.predict(self.lost_velocity_decay, elapsed_dt)
+diff --git a/src/pcdet_ros2/pcdet_ros2/pcdet_node.py b/src/pcdet_ros2/pcdet_ros2/pcdet_node.py
+index 4a7675f..cd153af 100644
+--- a/src/pcdet_ros2/pcdet_ros2/pcdet_node.py
++++ b/src/pcdet_ros2/pcdet_ros2/pcdet_node.py
+@@ -23,7 +23,7 @@ from pcdet.datasets import DatasetTemplate
+ from pcdet.models import build_network, load_data_to_gpu
+ from pcdet.utils import common_utils
+ from .nn_3d import BYTETracker
+-from .pointcloud_filters import count_points_in_rotated_boxes
++from .pointcloud_filters import count_points_in_rotated_boxes, refine_far_centers
+ 
+ 
+ 
+@@ -71,6 +71,16 @@ class PCDetROS(Node):
+                 mahalanobis_gate=self.__tracker_mahalanobis_gate__,
+                 bev_distance_gate=self.__tracker_bev_distance_gate__,
+                 lost_velocity_decay=self.__tracker_lost_velocity_decay__,
++                association=self.__tracker_association__,
++                association_velocity_weight=self.__tracker_velocity_weight__,
++                association_size_weight=self.__tracker_size_weight__,
++                coast_output_sec=self.__tracker_coast_output_sec__,
++                lost_in_second=self.__tracker_lost_in_second__,
++                relink_sec=self.__tracker_relink_sec__,
++                relink_radius=self.__tracker_relink_radius__,
++                velocity_smoothing_sec=self.__tracker_velocity_smoothing_sec__,
++                far_range_start=self.__tracker_far_range_start__,
++                far_high_threshold=self.__tracker_far_high_threshold__,
+             )
+             self.get_logger().info(
+                 f'Tracker motion model: {self.bytetracker.motion_model}'
+@@ -87,6 +97,9 @@ class PCDetROS(Node):
+         np_points = self.__convertCloudFormat__(cloud_array)
+         scores, dt_box_lidar, types = self.__runTorch__(np_points)
+         # dt_box_lidar.shape = (N, 7) -> 보통 [x, y, z, dx, dy, dz, heading] 순서
++        if self.__refine_far_centers__ and scores.size:
++            dt_box_lidar = refine_far_centers(
++                dt_box_lidar, np_points.reshape(-1, self.__num_features__))
+ 
+         if self.__min_points_in_box__ > 0 and scores.size:
+             point_counts = count_points_in_rotated_boxes(
+@@ -157,9 +170,10 @@ class PCDetROS(Node):
+             np.asarray(types),
+             timestamp=timestamp,
+         )
+-            
++
+         # 5) outputs에는 [x1,y1,z1,x2,y2,z2, track_id, score, cls,
+         #    idx, vx, vy, vz, yaw] 형태
++        self.__gate_points__ = np_points.reshape(-1, self.__num_features__)
+         self.__publishResults__(cloud_msg.header, outputs)
+ 
+     def __publishResults__(self, header, outputs):
+@@ -176,19 +190,103 @@ class PCDetROS(Node):
+         A low-score detection can legitimately update an existing track during
+         ByteTrack's second association.  It must not bypass the configured
+         publish threshold merely because the track already exists.
++
++        With publish_score_ema_alpha > 0 the threshold is applied to a per-track
++        exponentially smoothed score instead of the instantaneous one, so a
++        stable track does not blink out whenever a single frame dips below the
++        threshold (dominant failure mode at ~50 m, see eval 5f).
+         """
+         outputs = np.asarray(outputs, dtype=np.float32).reshape(-1, 14)
+         if not self.__allow_score_thresholding__ or not len(outputs):
+             return outputs
++        alpha = self.__publish_score_ema_alpha__
+         keep = np.ones(len(outputs), dtype=bool)
++        seen = set()
+         for index, output in enumerate(outputs):
++            score = float(output[7])
++            if alpha > 0.0:
++                track_id = int(output[6])
++                seen.add(track_id)
++                previous = self.__publish_score_ema__.get(track_id, score)
++                score = alpha * float(output[7]) + (1.0 - alpha) * previous
++                self.__publish_score_ema__[track_id] = score
+             class_index = int(round(float(output[8]))) - 1
+             if 0 <= class_index < len(self.__thr_arr__):
+-                keep[index] = (
+-                    float(output[7]) >= float(self.__thr_arr__[class_index])
+-                )
++                threshold = float(self.__thr_arr__[class_index])
++                if (self.__publish_far_threshold__ > 0.0
++                        and self.__tracker_far_range_start__ > 0.0):
++                    cx = (float(output[0]) + float(output[3])) / 2.0
++                    cy = (float(output[1]) + float(output[4])) / 2.0
++                    if (cx * cx + cy * cy) ** 0.5 >= self.__tracker_far_range_start__:
++                        threshold = min(threshold, self.__publish_far_threshold__)
++                # Schmitt publish: strict entry, generous continuation --
++                # removes threshold-flicker output holes (eval 5m).
++                tid = int(output[6])
++                if score >= threshold:
++                    self.__publishing__.add(tid)
++                    keep[index] = True
++                elif (self.__publish_hysteresis__ > 0.0
++                        and tid in self.__publishing__
++                        and score >= threshold - self.__publish_hysteresis__):
++                    keep[index] = True
++                else:
++                    self.__publishing__.discard(tid)
++                    keep[index] = False
++                if self.__static_gate__:
++                    keep[index] = self.__applyStaticGate__(tid, output,
++                                                           keep[index])
++        if alpha > 0.0 and len(self.__publish_score_ema__) > 4096:
++            self.__publish_score_ema__ = {
++                tid: v for tid, v in self.__publish_score_ema__.items()
++                if tid in seen
++            }
+         return outputs[keep]
+ 
++    def __applyStaticGate__(self, tid, output, keep):
++        """Static-track verification by vertical point profile.
++
++        Moving tracks are exempt (structures cannot move).  A track that has
++        been near-stationary for >1.5 s must look like a person-height column
++        (median height 1.15-2.3 m, top near sensor height in the leveled
++        preprocessed cloud); low stubs left by ground removal are structure
++        residue and get suppressed, while a verified standing person keeps
++        publishing even when the detector score sags (eval 5o).
++        """
++        pts = getattr(self, '__gate_points__', None)
++        cx = (float(output[0]) + float(output[3])) / 2.0
++        cy = (float(output[1]) + float(output[4])) / 2.0
++        entry = None
++        if pts is not None and len(pts):
++            d2 = (pts[:, 0] - cx) ** 2 + (pts[:, 1] - cy) ** 2
++            near = pts[d2 <= 0.64]
++            if len(near) >= 4:
++                z = near[:, 2]
++                entry = (float(z.max() - z.min()), float(z.max()))
++        hist = self.__geo_hist__.setdefault(tid, [])
++        hist.append(entry)
++        if len(hist) > 12:
++            hist.pop(0)
++        speed = float(np.hypot(float(output[10]), float(output[11])))
++        self.__static_sec__[tid] = (self.__static_sec__.get(tid, 0.0) + 0.1
++                                    if speed < 0.35 else 0.0)
++        if self.__static_sec__.get(tid, 0.0) < 1.5:
++            return keep
++        vals = [e for e in hist if e is not None]
++        if len(vals) < 4:
++            return keep
++        med_h = sorted(v[0] for v in vals)[len(vals) // 2]
++        med_top = sorted(v[1] for v in vals)[len(vals) // 2]
++        # Suppress only unambiguous structure residue (below any plausible
++        # person, including a crouching child); in-between shapes fall into an
++        # ambiguous zone where the gate stays out of the decision.
++        if med_h < 0.85 and med_top < -0.75:
++            self.__publishing__.discard(tid)
++            return False                       # structure-like static stub
++        if 1.15 <= med_h <= 2.3 and med_top >= -0.5:
++            self.__publishing__.add(tid)
++            return True                        # verified standing person
++        return keep
++
+     def __publishDetectionOnly__(self, header, scores, boxes, types):
+         """Publish raw detector boxes without creating tracker state."""
+         if self.__output_format__ == 'marker_array':
+@@ -563,6 +661,21 @@ class PCDetROS(Node):
+         self.declare_parameter("tracker_mahalanobis_gate", 16.27)
+         self.declare_parameter("tracker_bev_distance_gate", 8.0)
+         self.declare_parameter("tracker_lost_velocity_decay", 0.95)
++        self.declare_parameter("tracker_association", "iou")
++        self.declare_parameter("tracker_velocity_weight", 0.0)
++        self.declare_parameter("tracker_size_weight", 0.0)
++        self.declare_parameter("tracker_coast_output_sec", 0.0)
++        self.declare_parameter("tracker_lost_in_second", False)
++        self.declare_parameter("tracker_relink_sec", 0.0)
++        self.declare_parameter("tracker_relink_radius", 2.0)
++        self.declare_parameter("tracker_velocity_smoothing_sec", 0.0)
++        self.declare_parameter("tracker_far_range_start", 0.0)
++        self.declare_parameter("tracker_far_high_threshold", 0.0)
++        self.declare_parameter("publish_far_threshold", 0.0)
++        self.declare_parameter("refine_far_centers", False)
++        self.declare_parameter("publish_hysteresis", 0.0)
++        self.declare_parameter("static_gate_enabled", False)
++        self.declare_parameter("publish_score_ema_alpha", 0.0)
+ 
+         self.__config_file__ = self.get_parameter("config_file").value
+         self.__package_folder_path__ = self.get_parameter("package_folder_path").value
+@@ -608,6 +721,47 @@ class PCDetROS(Node):
+         self.__tracker_lost_velocity_decay__ = self.get_parameter(
+             "tracker_lost_velocity_decay"
+         ).value
++        self.__tracker_association__ = str(
++            self.get_parameter("tracker_association").value
++        )
++        self.__tracker_velocity_weight__ = float(
++            self.get_parameter("tracker_velocity_weight").value
++        )
++        self.__tracker_size_weight__ = float(
++            self.get_parameter("tracker_size_weight").value
++        )
++        self.__tracker_coast_output_sec__ = float(
++            self.get_parameter("tracker_coast_output_sec").value
++        )
++        self.__tracker_lost_in_second__ = bool(
++            self.get_parameter("tracker_lost_in_second").value)
++        self.__tracker_relink_sec__ = float(
++            self.get_parameter("tracker_relink_sec").value)
++        self.__tracker_relink_radius__ = float(
++            self.get_parameter("tracker_relink_radius").value)
++        self.__tracker_velocity_smoothing_sec__ = float(
++            self.get_parameter("tracker_velocity_smoothing_sec").value)
++        self.__tracker_far_range_start__ = float(
++            self.get_parameter("tracker_far_range_start").value)
++        self.__tracker_far_high_threshold__ = float(
++            self.get_parameter("tracker_far_high_threshold").value)
++        self.__publish_far_threshold__ = float(
++            self.get_parameter("publish_far_threshold").value)
++        self.__refine_far_centers__ = bool(
++            self.get_parameter("refine_far_centers").value)
++        self.__publish_hysteresis__ = float(
++            self.get_parameter("publish_hysteresis").value)
++        self.__publishing__ = set()
++        self.__static_gate__ = bool(
++            self.get_parameter("static_gate_enabled").value)
++        self.__geo_hist__ = {}
++        self.__static_sec__ = {}
++        self.__publish_score_ema_alpha__ = float(
++            self.get_parameter("publish_score_ema_alpha").value
++        )
++        if not 0.0 <= self.__publish_score_ema_alpha__ <= 1.0:
++            raise ValueError('publish_score_ema_alpha must be in [0, 1]')
++        self.__publish_score_ema__ = {}
+ 
+         valid_output_formats = ('marker_array', 'detection3d_array')
+         if self.__output_format__ not in valid_output_formats:
+diff --git a/src/pcdet_ros2/pcdet_ros2/pointcloud_filters.py b/src/pcdet_ros2/pcdet_ros2/pointcloud_filters.py
+index d1b96f4..aa39218 100644
+--- a/src/pcdet_ros2/pcdet_ros2/pointcloud_filters.py
++++ b/src/pcdet_ros2/pcdet_ros2/pointcloud_filters.py
+@@ -269,3 +269,102 @@ def count_points_in_rotated_boxes(points, boxes):
+         )
+         counts[index] = np.count_nonzero(inside)
+     return counts
++
++
++def refine_far_centers(boxes, points, range_start=40.0, radius=0.9,
++                       min_points=3, max_shift=1.0):
++    """Snap far-range box centres to the centroid of nearby points (in place).
++
++    At ~55 m a pedestrian returns only a handful of points; the regressed box
++    centre jitters by ~1 m while the points themselves sit on the person.  For
++    boxes beyond ``range_start`` the XY centre is re-estimated as the centroid
++    of points within ``radius`` (BEV) of the predicted centre.  The shift is
++    clamped to ``max_shift`` so a bad neighbourhood cannot teleport a box.
++    Returns the refined boxes (same array, modified in place).
++    """
++    import numpy as _np
++    boxes = _np.asarray(boxes)
++    if boxes.size == 0 or len(points) == 0:
++        return boxes
++    pts = _np.asarray(points)[:, :2]
++    for i in range(len(boxes)):
++        cx, cy = float(boxes[i][0]), float(boxes[i][1])
++        if (cx * cx + cy * cy) ** 0.5 < range_start:
++            continue
++        d2 = (pts[:, 0] - cx) ** 2 + (pts[:, 1] - cy) ** 2
++        near = d2 <= radius * radius
++        if int(near.sum()) < min_points:
++            continue
++        centroid = pts[near].mean(axis=0)
++        shift = centroid - _np.array([cx, cy])
++        norm = float(_np.linalg.norm(shift))
++        if norm > max_shift:
++            shift *= max_shift / norm
++        boxes[i][0] = cx + shift[0]
++        boxes[i][1] = cy + shift[1]
++    return boxes
++
++
++def far_cluster_proposals(points, range_start=40.0, cell=0.4,
++                          min_points=8, min_height=1.2, max_height=2.3,
++                          min_top_z=-0.4, max_width=1.6):
++    """Geometric pedestrian proposals from far-range points (LiDAR-only).
++
++    After ground alignment/removal the far scene is sparse; a standing or
++    walking person is a ~1.7 m tall vertical cluster whose top sits near
++    sensor height, while structure residue left by ground removal is low
++    (measured: person h~1.77 top~+0.04 vs pillar h~0.72 top~-0.91).  Clusters
++    are formed by BEV grid connected components (no learning, platform
++    agnostic) and filtered by those measured margins.  Returns (N,7) boxes
++    [x, y, z_center, 0.7, 0.7, h, 0] in the input frame.
++    """
++    import numpy as _np
++    pts = _np.asarray(points)
++    if len(pts) == 0:
++        return _np.empty((0, 7), dtype=_np.float32)
++    rng = _np.hypot(pts[:, 0], pts[:, 1])
++    far = pts[rng >= range_start]
++    if len(far) < min_points:
++        return _np.empty((0, 7), dtype=_np.float32)
++    cx = _np.floor(far[:, 0] / cell).astype(_np.int64)
++    cy = _np.floor(far[:, 1] / cell).astype(_np.int64)
++    # 8-connected BEV components via iterative label merging on occupied cells
++    cells = {}
++    for index, key in enumerate(zip(cx.tolist(), cy.tolist())):
++        cells.setdefault(key, []).append(index)
++    label = {}
++    current = 0
++    for key in cells:
++        if key in label:
++            continue
++        stack = [key]
++        label[key] = current
++        while stack:
++            kx, ky = stack.pop()
++            for dx in (-1, 0, 1):
++                for dy in (-1, 0, 1):
++                    nk = (kx + dx, ky + dy)
++                    if nk in cells and nk not in label:
++                        label[nk] = current
++                        stack.append(nk)
++        current += 1
++    groups = {}
++    for key, indices in cells.items():
++        groups.setdefault(label[key], []).extend(indices)
++    boxes = []
++    for indices in groups.values():
++        if len(indices) < min_points:
++            continue
++        p = far[indices]
++        height = float(p[:, 2].max() - p[:, 2].min())
++        top = float(p[:, 2].max())
++        width = float(max(p[:, 0].max() - p[:, 0].min(),
++                          p[:, 1].max() - p[:, 1].min()))
++        if not (min_height <= height <= max_height):
++            continue
++        if top < min_top_z or width > max_width:
++            continue
++        boxes.append([float(p[:, 0].mean()), float(p[:, 1].mean()),
++                      float((p[:, 2].max() + p[:, 2].min()) / 2.0),
++                      0.7, 0.7, max(height, 1.2), 0.0])
++    return _np.asarray(boxes, dtype=_np.float32).reshape(-1, 7)

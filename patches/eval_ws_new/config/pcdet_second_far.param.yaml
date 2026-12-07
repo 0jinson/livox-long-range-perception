@@ -1,0 +1,41 @@
+pcdet:
+  ros__parameters:
+    # Far-range (50~60 m) pedestrian tracking profile — adopted combo from the
+    # 2026-10-27 sweep (docs/EVALUATION.md 5f):
+    #   distance association + EMA publish filter + 1.5 s lost tolerance.
+    # Run behind pointcloud_live_preprocessor (ground align + accumulate +
+    # ground removal) exactly like the deployed pipeline.
+    config_file: "cfgs/kitti_models/second_KN.yaml"
+    model_file: "checkpoints/second_KN.pth"
+
+    allow_memory_fractioning: False
+    allow_score_thresholding: True
+    num_features: 4
+    device_id: 0
+    device_memory_fraction: 6.0
+    threshold_array: [1.0, 0.3, 1.0]     # [Car, Pedestrian, Cyclist]
+
+    tracker_min_hits: 5              # consecutive confirmation (bundle graft, with long EMA)
+    tracker_frame_rate: 10.0
+    tracker_low_score_threshold: 0.1
+    tracker_match_threshold: 0.95
+    tracker_second_match_threshold: 0.98
+    tracker_unconfirmed_match_threshold: 0.90
+    tracker_max_lost_sec: 1.5            # ↑ from 1.0: fewer far-range fragments
+    tracker_mahalanobis_gate: 16.27
+    tracker_bev_distance_gate: 1.75      # association radius for bev_distance
+    tracker_lost_velocity_decay: 0.95
+
+    tracker_association: "bev_distance"  # far boxes rarely overlap -> IoU starves
+    tracker_velocity_weight: 0.2         # direction consistency: fewer crossing swaps (IDF1 +14%)
+    publish_score_ema_alpha: 0.15        # long score memory (~13 frames; bundle graft — rec +2%p, rover5 +5%p)
+    tracker_lost_in_second: true         # occluded person re-detects at low score -> revive, not re-birth (IDF1 +19%)
+    tracker_relink_sec: 2.0              # inherit identity for near-extrapolation re-births (no coast output)
+    tracker_relink_radius: 2.0
+    tracker_velocity_smoothing_sec: 1.0  # publish displacement velocity (speed RMSE 0.53 -> 0.30)
+    tracker_far_range_start: 40.0        # beyond this, pedestrian confidence is calibrated down
+    tracker_far_high_threshold: 0.28     # new-track/high threshold at range (score calibration, 1 param)
+    publish_far_threshold: 0.28          # Schmitt entry at range (near stays 0.3)
+    publish_hysteresis: 0.08             # Schmitt exit = entry-0.08; kills flicker holes (recall +3.4%p at equal MOTA)
+    static_gate_enabled: true            # verify static tracks: suppress structure stubs,
+                                         # protect standing persons (rover5 recall 0.48->0.74, MOTA +0.06)

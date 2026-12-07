@@ -1,0 +1,423 @@
+<title>원거리 보행자 추적 평가 — 배포 vs 개선(온라인/후처리)</title>
+<style>
+  :root{
+    --ground:#0b0f14; --panel:#141b24; --panel2:#1b2430; --line:#263241;
+    --ink:#e7edf3; --mut:#8a97a6; --dim:#5d6b7a;
+    --gt:#f2ead9; --second:#36d6c3; --center:#ff9d42;
+    --good:#4cc38a; --bad:#e5675b; --accent:#6ea8fe;
+    --mono:ui-monospace,"SF Mono","JetBrains Mono",Menlo,Consolas,monospace;
+    --ui:system-ui,-apple-system,"Segoe UI",Roboto,sans-serif;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;background:var(--ground);color:var(--ink);font-family:var(--ui);
+    font-size:14px;line-height:1.5;-webkit-font-smoothing:antialiased}
+  h1,h2,h3{text-wrap:balance;margin:0}
+  .wrap{max-width:1360px;margin:0 auto;padding:22px 22px 64px}
+  header{display:flex;flex-wrap:wrap;align-items:baseline;gap:10px 18px;
+    border-bottom:1px solid var(--line);padding-bottom:16px;margin-bottom:18px}
+  header h1{font-size:20px;font-weight:650;letter-spacing:-.01em}
+  header .sub{color:var(--mut);font-size:13px}
+  .tag{font-family:var(--mono);font-size:11px;color:var(--dim);
+    border:1px solid var(--line);border-radius:4px;padding:2px 7px}
+  .bags{display:flex;gap:6px;margin-left:auto}
+  .bags button{font-family:var(--mono);font-size:12px;color:var(--mut);
+    background:var(--panel);border:1px solid var(--line);border-radius:6px;
+    padding:6px 11px;cursor:pointer;transition:.12s}
+  .bags button:hover{color:var(--ink);border-color:var(--dim)}
+  .bags button.on{color:var(--ground);background:var(--accent);border-color:var(--accent);font-weight:600}
+  .grid{display:grid;grid-template-columns:minmax(0,1.55fr) minmax(300px,1fr);gap:18px}
+  @media(max-width:920px){.grid{grid-template-columns:1fr}}
+  .card{background:var(--panel);border:1px solid var(--line);border-radius:10px;padding:14px}
+  .card h3{font-size:12px;text-transform:uppercase;letter-spacing:.07em;color:var(--mut);
+    font-weight:600;margin-bottom:10px}
+  /* BEV */
+  .bevwrap{position:relative;background:var(--ground);border:1px solid var(--line);
+    border-radius:10px;overflow:hidden}
+  #bev{display:block;width:100%;height:auto}
+  .legend{display:flex;flex-wrap:wrap;gap:14px;align-items:center;margin-top:12px;
+    font-size:12px;color:var(--mut)}
+  .legend .it{display:flex;align-items:center;gap:6px;cursor:pointer;user-select:none;
+    padding:3px 6px;border-radius:5px;border:1px solid transparent}
+  .legend .it:hover{border-color:var(--line)}
+  .legend .it.off{opacity:.38}
+  .sw{width:14px;height:14px;border-radius:3px;flex:none}
+  .sw.gt{background:var(--gt)} .sw.second{background:var(--second)} .sw.center{background:var(--center)}
+  /* controls */
+  .controls{display:flex;align-items:center;gap:14px;margin-top:14px;flex-wrap:wrap}
+  .play{width:42px;height:42px;border-radius:50%;flex:none;cursor:pointer;
+    background:var(--accent);border:none;color:var(--ground);font-size:16px;
+    display:grid;place-items:center}
+  .play:hover{filter:brightness(1.08)}
+  .tl{flex:1;min-width:200px;display:flex;align-items:center;gap:10px}
+  input[type=range]{width:100%;accent-color:var(--accent);height:4px}
+  .clock{font-family:var(--mono);font-size:13px;color:var(--ink);min-width:116px;
+    text-align:right;font-variant-numeric:tabular-nums}
+  .spd{font-family:var(--mono);font-size:12px;color:var(--mut);background:var(--panel2);
+    border:1px solid var(--line);border-radius:6px;padding:5px 8px;cursor:pointer}
+  /* metrics */
+  .vs{display:grid;grid-template-columns:1fr 1fr;gap:10px;margin-bottom:6px}
+  .mcard{border:1px solid var(--line);border-radius:8px;padding:11px 12px;background:var(--panel2)}
+  .mcard .nm{font-family:var(--mono);font-size:12px;font-weight:600;display:flex;
+    align-items:center;gap:7px;margin-bottom:9px}
+  .mrow{display:flex;justify-content:space-between;align-items:baseline;gap:8px;
+    padding:3px 0;font-size:13px}
+  .mrow .k{color:var(--mut);font-size:12px}
+  .mrow .v{font-family:var(--mono);font-variant-numeric:tabular-nums;font-size:15px;font-weight:600}
+  .win{color:var(--good)} .lose{color:var(--ink)}
+  table{width:100%;border-collapse:collapse;font-size:12.5px}
+  th,td{text-align:right;padding:5px 6px;border-bottom:1px solid var(--line);
+    font-variant-numeric:tabular-nums;font-family:var(--mono)}
+  th{color:var(--mut);font-weight:600;font-size:11px;text-transform:uppercase;letter-spacing:.04em}
+  td:first-child,th:first-child{text-align:left}
+  .dotc{display:inline-block;width:8px;height:8px;border-radius:50%;margin-right:6px}
+  #errchart{display:block;width:100%;height:auto;margin-top:4px}
+  .hint{color:var(--dim);font-size:11.5px;margin-top:8px;line-height:1.45}
+  .foot{color:var(--dim);font-size:12px;margin-top:26px;border-top:1px solid var(--line);
+    padding-top:14px;line-height:1.6}
+  .foot code{font-family:var(--mono);color:var(--mut)}
+</style>
+
+<div class="wrap">
+  <header>
+    <h1>원거리 보행자 추적 평가</h1>
+    <span class="sub">RTK GT 대비 · BEV(X 우측, Z 전방) · gate <span id="gatev"></span> m</span>
+    <span class="tag">2026-10-14 · 원거리 47~62 m · LiDAR 단독</span>
+    <div class="bags" id="bags"></div>
+  </header>
+
+  <div class="grid">
+    <div>
+      <div class="bevwrap">
+        <canvas id="bev" width="760" height="760"></canvas>
+      </div>
+      <div class="legend" id="legend">
+        <span class="it" data-k="gt"><span class="sw gt"></span>GT (실측 궤적)</span>
+        <span id="mlegend" style="display:contents"></span>
+        <span class="it" data-k="trail" style="margin-left:auto"><span class="sw" style="background:var(--dim)"></span>잔상(trail)</span>
+      </div>
+      <div class="controls">
+        <button class="play" id="play">▶</button>
+        <div class="tl">
+          <input type="range" id="slider" min="0" max="1000" value="0" step="1">
+        </div>
+        <span class="clock" id="clock">0.0 / 0.0 s</span>
+        <span class="spd" id="spd">1.0×</span>
+        <span class="spd" id="reset">⤢ 맞춤</span>
+      </div>
+      <p class="hint">× 표식은 평가기가 각 보행자에 <b>배정한 트랙</b> 위치입니다. 흰 점에서 멀수록 위치 오차가 큽니다. 범례를 눌러 표시를 끄고 켤 수 있습니다.<br>
+      ▲ <b>SENSOR (0,0)</b> = 센서 원점(원거리에선 화면 밖일 수 있음). <span style="color:var(--second)">점선 원</span>은 센서로부터 거리(m), 직교 격자는 2 m 간격.<br>
+      🔍 <b>마우스 휠 = 확대/축소</b>, <b>드래그 = 이동</b>, <b>⤢ 맞춤 = 원래대로</b>. 기본은 보행자 무리에 맞춰 확대됩니다.</p>
+    </div>
+
+    <div style="display:flex;flex-direction:column;gap:14px">
+      <div class="card">
+        <h3>모델 비교 — <span id="bagname"></span></h3>
+        <div class="vs" id="vs"></div>
+        <p class="hint">더 좋은 값에 <span style="color:var(--good)">초록</span> 표시. 위치·속도 오차는 낮을수록, 커버율(recall)은 높을수록 좋음.</p>
+      </div>
+      <div class="card">
+        <h3>보행자별 (recall · 위치 RMSE)</h3>
+        <div style="overflow-x:auto"><table id="rtab"></table></div>
+      </div>
+      <div class="card">
+        <h3>위치 오차 시간축 (m)</h3>
+        <canvas id="errchart" width="420" height="190"></canvas>
+        <p class="hint" id="errhint"></p>
+      </div>
+    </div>
+  </div>
+
+  <div class="foot">
+    평가 프로토콜: 데이터셋 <code>EVALUATION_NOTE.md</code> — BEV(X,Z)만 비교, <code>in_bag=1</code>만,
+    1.5 s 초과 GT 공백 제외, <code>t_bag</code> 정렬, 매칭 gate 2.0 m, sticky 최근접 배정,
+    방위 정렬 +1.162°, 발행임계 근0.3/원0.28(Schmitt 유지 0.20). LiDAR→카메라 외부보정으로 GT 좌표계 변환.
+    후처리 모드 = 트랙별 RTS 스무딩 + 발행 공백(≤1.5 s) 보간 (기록/분석용, 지연 허용).
+  </div>
+</div>
+
+<script>
+const DATA = /*__DATA__*/{};
+</script>
+<script>
+(function(){
+  const bags = Object.keys(DATA.bags);
+  // model set is data-driven (model_meta); falls back to the original 2 models
+  const MM = DATA.model_meta || [{key:'second',label:'SECOND',color:'#36d6c3'},
+                                 {key:'center',label:'CenterPoint',color:'#ff9d42'}];
+  const MKEYS = MM.map(m=>m.key), MLAB={}, COL={gt:'#f2ead9'};
+  MM.forEach(m=>{COL[m.key]=m.color; MLAB[m.key]=m.label;});
+  const show = {gt:true, trail:true}; MKEYS.forEach(k=>show[k]=true);
+  function hexA(hex,a){const n=parseInt(hex.slice(1),16);
+    return `rgba(${(n>>16)&255},${(n>>8)&255},${n&255},${a})`;}
+  let curBag = bags[0], t=0, playing=false, speed=1, lastTs=0;
+  document.getElementById('gatev').textContent = DATA.gate_m;
+
+  // bag tabs
+  const bagsEl = document.getElementById('bags');
+  bags.forEach(b=>{
+    const btn=document.createElement('button'); btn.textContent=b; btn.dataset.b=b;
+    btn.onclick=()=>{curBag=b; t=0; V={zoom:1,panx:0,pany:0}; sync(); render();}; bagsEl.appendChild(btn);
+  });
+
+  // model legend items (dynamic, before attaching toggles)
+  const mleg=document.getElementById('mlegend');
+  MM.forEach(m=>{const s=document.createElement('span');s.className='it';s.dataset.k=m.key;
+    s.innerHTML=`<span class="sw" style="background:${m.color}"></span>${m.label}`;
+    mleg.appendChild(s);});
+
+  // legend toggles
+  document.querySelectorAll('.legend .it').forEach(it=>{
+    it.onclick=()=>{const k=it.dataset.k; show[k]=!show[k]; it.classList.toggle('off',!show[k]); render();};
+  });
+
+  const bev=document.getElementById('bev'), bx=bev.getContext('2d');
+  const ec=document.getElementById('errchart'), ex=ec.getContext('2d');
+  const slider=document.getElementById('slider'), clock=document.getElementById('clock');
+
+  function bounds(E){
+    let minX=1e9,maxX=-1e9,minZ=1e9,maxZ=-1e9;
+    const upd=(x,z)=>{if(x==null||z==null)return;
+      if(x<minX)minX=x;if(x>maxX)maxX=x;if(z<minZ)minZ=z;if(z>maxZ)maxZ=z;};
+    for(const r in E.rovers){const o=E.rovers[r];for(let i=0;i<o.X.length;i++)upd(o.X[i],o.Z[i]);}
+    // include model tracks so their markers stay in view (fit to DATA, not the sensor)
+    for(const m in E.models){const mm=E.models[m];for(const r in mm){const o=mm[r];
+      for(let i=0;i<o.aX.length;i++)upd(o.aX[i],o.aZ[i]);}}
+    if(minX>maxX){minX=-1;maxX=1;minZ=0;maxZ=2;}
+    const pad=2.0; minX-=pad;maxX+=pad;minZ-=pad;maxZ+=pad;
+    const W=bev.width,H=bev.height,m=26;
+    // EQUAL aspect: same metres-per-pixel on X and Z (range rings are true circles)
+    const s=Math.min((W-2*m)/(maxX-minX),(H-2*m)/(maxZ-minZ));
+    return {minX,maxX,minZ,maxZ,s,midX:(minX+maxX)/2,midZ:(minZ+maxZ)/2,cx:W/2,cy:H/2};
+  }
+  let B, V={zoom:1,panx:0,pany:0};   // interactive zoom / pan on top of the fit
+  function toPx(x,z){
+    const bx0=B.cx+(x-B.midX)*B.s, by0=B.cy-(z-B.midZ)*B.s;
+    return [(bx0-B.cx)*V.zoom+B.cx+V.panx, (by0-B.cy)*V.zoom+B.cy+V.pany];
+  }
+
+  function nearestIdx(tarr, tq, tol){
+    // tarr sorted; return index with |t-tq|<=tol closest, else -1
+    let lo=0,hi=tarr.length-1,best=-1,bd=tol;
+    for(let i=0;i<tarr.length;i++){const d=Math.abs(tarr[i]-tq);
+      if(d<=bd){bd=d;best=i;} if(tarr[i]>tq+tol)break;}
+    return best;
+  }
+
+  function render(){
+    const E=DATA.bags[curBag]; B=bounds(E);
+    const W=bev.width,H=bev.height;
+    bx.clearRect(0,0,W,H);
+    const [ox,oy]=toPx(0,0);
+    bx.textAlign='left'; bx.textBaseline='alphabetic';
+    // Cartesian grid every 2 m, with metre tick labels; axes (x=0, z=0) emphasised
+    bx.lineWidth=1; bx.font='10px ui-monospace';
+    for(let xx=Math.ceil(B.minX/2)*2; xx<=B.maxX; xx+=2){const[px]=toPx(xx,0);
+      bx.strokeStyle = xx===0?'rgba(140,151,166,0.32)':'rgba(110,168,254,0.06)';
+      bx.beginPath();bx.moveTo(px,0);bx.lineTo(px,H);bx.stroke();
+      if(xx!==0){bx.fillStyle='rgba(120,135,150,0.6)';bx.fillText(xx,px+2,H-6);}}
+    for(let zz=Math.ceil(B.minZ/2)*2; zz<=B.maxZ; zz+=2){const[,py]=toPx(0,zz);
+      bx.strokeStyle = zz===0?'rgba(140,151,166,0.32)':'rgba(110,168,254,0.06)';
+      bx.beginPath();bx.moveTo(0,py);bx.lineTo(W,py);bx.stroke();
+      if(zz!==0){bx.fillStyle='rgba(120,135,150,0.6)';bx.fillText(zz+' m',4,py-3);}}
+    // range rings centred on the sensor — read sensor→object distance at a glance
+    const maxR=Math.ceil(Math.max(Math.hypot(B.minX,B.minZ),Math.hypot(B.maxX,B.minZ),
+                                  Math.hypot(B.minX,B.maxZ),Math.hypot(B.maxX,B.maxZ)));
+    const rStep=maxR>24?5:2;
+    bx.setLineDash([3,4]);
+    for(let r=rStep;r<=maxR;r+=rStep){
+      bx.strokeStyle='rgba(54,214,195,0.16)';bx.lineWidth=1;
+      bx.beginPath();bx.arc(ox,oy,r*B.s*V.zoom,0,7);bx.stroke();
+      const[lx,ly]=toPx(0,r);                     // label along +Z (toward the targets)
+      bx.fillStyle='rgba(54,214,195,0.6)';bx.font='10px ui-monospace';
+      bx.fillText(r+' m',lx+3,ly);
+    }
+    bx.setLineDash([]);
+    // sensor forward (+Z) axis arrow
+    bx.strokeStyle='rgba(159,182,214,0.45)';bx.lineWidth=1.5;
+    const[,ztop]=toPx(0,B.maxZ-0.2);
+    bx.beginPath();bx.moveTo(ox,oy);bx.lineTo(ox,ztop);bx.stroke();
+    bx.beginPath();bx.moveTo(ox,ztop);bx.lineTo(ox-4,ztop+7);bx.lineTo(ox+4,ztop+7);bx.closePath();
+    bx.fillStyle='rgba(159,182,214,0.45)';bx.fill();
+    // sensor marker (precise, at exact 0,0)
+    bx.fillStyle='#6ea8fe';
+    bx.beginPath();bx.moveTo(ox,oy-8);bx.lineTo(ox+7,oy+5);bx.lineTo(ox-7,oy+5);bx.closePath();bx.fill();
+    bx.strokeStyle='#dfeaff';bx.lineWidth=1.3;bx.beginPath();bx.arc(ox,oy,2.4,0,7);bx.stroke();
+    bx.fillStyle='#9fb6d6';bx.font='bold 11px ui-monospace';
+    bx.fillText('SENSOR (0,0)',ox+10,oy+16);
+
+    const names=Object.keys(E.rovers).sort();
+    // faint full GT paths as reference
+    if(show.gt){
+      names.forEach(nm=>{const o=E.rovers[nm];
+        bx.strokeStyle='rgba(242,234,217,0.14)';bx.lineWidth=1.3;bx.beginPath();let st=false;
+        for(let i=0;i<o.X.length;i++){if(o.X[i]==null){st=false;continue;}
+          const[px,py]=toPx(o.X[i],o.Z[i]); if(!st){bx.moveTo(px,py);st=true;}else bx.lineTo(px,py);}
+        bx.stroke();});
+    }
+    // trails + current points
+    names.forEach(nm=>{
+      const o=E.rovers[nm];
+      const gi=nearestIdx(o.t,t,0.12);
+      // GT trail
+      if(show.gt && show.trail){
+        bx.strokeStyle='rgba(242,234,217,0.5)';bx.lineWidth=2;bx.beginPath();let st=false;
+        for(let i=0;i<o.t.length && o.t[i]<=t+0.001;i++){if(o.X[i]==null){st=false;continue;}
+          const[px,py]=toPx(o.X[i],o.Z[i]); if(!st){bx.moveTo(px,py);st=true;}else bx.lineTo(px,py);}
+        bx.stroke();
+      }
+      // model assigned trails.  Break the polyline on physically impossible
+      // jumps (>1.5 m between 0.2 s samples = assignment switched to another
+      // person's track) so switches don't render as fake straight "teleport"
+      // lines across the scene.
+      MKEYS.forEach(m=>{
+        if(!show[m]||!E.models[m])return; const mm=E.models[m][nm]; if(!mm)return;
+        if(show.trail){
+          bx.strokeStyle=hexA(COL[m],0.55);
+          bx.lineWidth=1.6;bx.beginPath();let st=false,lx=0,lz=0;
+          for(let i=0;i<o.t.length && o.t[i]<=t+0.001;i++){
+            if(mm.aX[i]==null){st=false;continue;}
+            const X=mm.aX[i],Z=mm.aZ[i];
+            if(st && Math.hypot(X-lx,Z-lz)>1.5) st=false;   // id-switch jump
+            const[px,py]=toPx(X,Z);
+            if(!st){bx.moveTo(px,py);st=true;}else bx.lineTo(px,py);
+            lx=X;lz=Z;
+          }
+          bx.stroke();
+        }
+      });
+      // current GT dot + label
+      if(show.gt && gi>=0 && o.X[gi]!=null){
+        const[px,py]=toPx(o.X[gi],o.Z[gi]);
+        bx.fillStyle=COL.gt;bx.beginPath();bx.arc(px,py,5.5,0,7);bx.fill();
+        bx.fillStyle='rgba(242,234,217,0.85)';bx.font='bold 11px ui-monospace';
+        bx.fillText(nm.replace('rover','R'),px+8,py+4);
+      }
+      // current model markers + error vector
+      MKEYS.forEach(m=>{
+        if(!show[m]||!E.models[m])return; const mm=E.models[m][nm]; if(!mm||gi<0)return;
+        if(mm.aX[gi]==null)return;
+        const[px,py]=toPx(mm.aX[gi],mm.aZ[gi]);
+        const c=COL[m];
+        if(show.gt && o.X[gi]!=null){const[gx,gy]=toPx(o.X[gi],o.Z[gi]);
+          bx.strokeStyle=c;bx.globalAlpha=.5;bx.lineWidth=1;bx.beginPath();bx.moveTo(gx,gy);bx.lineTo(px,py);bx.stroke();bx.globalAlpha=1;}
+        bx.strokeStyle=c;bx.lineWidth=2;
+        bx.beginPath();bx.moveTo(px-5,py-5);bx.lineTo(px+5,py+5);
+        bx.moveTo(px+5,py-5);bx.lineTo(px-5,py+5);bx.stroke();
+      });
+    });
+    renderErr();
+    clock.textContent=t.toFixed(1)+' / '+E.tmax.toFixed(1)+' s';
+    slider.value=Math.round(t/E.tmax*1000)||0;
+    // bag tab highlight
+    document.querySelectorAll('#bags button').forEach(b=>b.classList.toggle('on',b.dataset.b===curBag));
+  }
+
+  function renderErr(){
+    const E=DATA.bags[curBag],W=ec.width,H=ec.height,pad=26;
+    ex.clearRect(0,0,W,H);
+    const names=Object.keys(E.rovers).sort();
+    // y max
+    let ym=DATA.gate_m;
+    ex.strokeStyle='var(--line)';ex.fillStyle='#5d6b7a';ex.font='10px ui-monospace';ex.lineWidth=1;
+    // axes
+    ex.strokeStyle='rgba(255,255,255,0.08)';
+    for(let g=0;g<=ym;g+=0.5){const y=H-pad-(g/ym)*(H-2*pad);
+      ex.beginPath();ex.moveTo(pad,y);ex.lineTo(W-4,y);ex.stroke();
+      ex.fillText(g.toFixed(1),2,y+3);}
+    const X=tt=>pad+(tt/E.tmax)*(W-pad-4);
+    const Y=e=>H-pad-(Math.min(e,ym)/ym)*(H-2*pad);
+    MKEYS.forEach(m=>{
+      if(!show[m]||!E.models[m])return;
+      ex.strokeStyle=COL[m];ex.lineWidth=1.3;ex.globalAlpha=.9;
+      names.forEach(nm=>{const o=E.rovers[nm],mm=E.models[m][nm];if(!mm)return;
+        ex.beginPath();let st=false;
+        for(let i=0;i<o.t.length;i++){const e=mm.e[i];if(e==null){st=false;continue;}
+          const px=X(o.t[i]),py=Y(e); if(!st){ex.moveTo(px,py);st=true;}else ex.lineTo(px,py);}
+        ex.stroke();});
+      ex.globalAlpha=1;
+    });
+    // playhead
+    ex.strokeStyle='rgba(231,237,243,0.6)';ex.lineWidth=1;
+    ex.beginPath();ex.moveTo(X(t),4);ex.lineTo(X(t),H-pad);ex.stroke();
+  }
+
+  function fmt(v,p=3){return v==null?'—':(+v).toFixed(p);}
+  function pct(v){return v==null?'—':(v*100).toFixed(1)+'%';}
+
+  function sync(){
+    const E=DATA.bags[curBag];
+    document.getElementById('bagname').textContent=curBag;
+    // vs cards
+    const vs=document.getElementById('vs');vs.innerHTML='';
+    const ms=MKEYS,labels=MLAB;
+    const mo={}; ms.forEach(m=>mo[m]=E.metrics[m]?E.metrics[m].overall:null);
+    const better=(a,b,low)=>{if(a==null||b==null)return [false,false];
+      return low?[a<b,b<a]:[a>b,b>a];};
+    const fields=[['recall','커버율',false,pct],['rmse_pos','위치 RMSE',true,v=>fmt(v,3)+' m'],
+                  ['rmse_speed','속도 RMSE',true,v=>fmt(v,3)+' m/s'],['id_switches','ID 스위치',true,v=>v]];
+    ms.forEach(m=>{
+      const o=mo[m]; const card=document.createElement('div');card.className='mcard';
+      let h=`<div class="nm"><span class="dotc" style="background:${COL[m]}"></span>${labels[m]}</div>`;
+      fields.forEach(([key,lab,low,f])=>{
+        // best across ALL models for this field
+        let bestv=null;
+        ms.forEach(m2=>{const v=mo[m2]?mo[m2][key]:null;
+          if(v==null)return;
+          if(bestv==null||(low?v<bestv:v>bestv))bestv=v;});
+        const w=(o&&o[key]!=null&&bestv!=null&&o[key]===bestv);
+        h+=`<div class="mrow"><span class="k">${lab}</span><span class="v ${w?'win':'lose'}">${o?f(o[key]):'—'}</span></div>`;
+      });
+      card.innerHTML=h;vs.appendChild(card);
+    });
+    // rover table
+    const tab=document.getElementById('rtab');
+    let th=`<tr><th>보행자</th>`;
+    MKEYS.forEach(m=>th+=`<th style="color:${COL[m]}">recall</th>`);
+    MKEYS.forEach(m=>th+=`<th style="color:${COL[m]}">RMSE</th>`);
+    th+=`</tr>`;
+    const names=Object.keys(E.rovers).sort();
+    names.forEach(nm=>{
+      th+=`<tr><td><span class="dotc" style="background:var(--gt)"></span>${nm}</td>`;
+      MKEYS.forEach(m=>{const r=E.metrics[m]&&E.metrics[m].per_rover[nm];
+        th+=`<td style="color:${COL[m]}">${r?pct(r.recall):'—'}</td>`;});
+      MKEYS.forEach(m=>{const r=E.metrics[m]&&E.metrics[m].per_rover[nm];
+        th+=`<td style="color:${COL[m]}">${r?fmt(r.rmse_pos,2):'—'}</td>`;});
+      th+=`</tr>`;
+    });
+    tab.innerHTML=th;
+    document.getElementById('errhint').innerHTML=
+      MM.map(m=>`<span style="color:${m.color}">■</span> ${m.label}`).join(' &nbsp; ')+
+      `<br>각 선은 보행자 1명의 위치 오차. 세로선=현재 시각. 상한 ${DATA.gate_m} m(gate).`;
+  }
+
+  // playback
+  document.getElementById('play').onclick=function(){playing=!playing;this.textContent=playing?'❚❚':'▶';
+    if(playing){lastTs=performance.now();requestAnimationFrame(loop);}};
+  slider.oninput=function(){const E=DATA.bags[curBag];t=(+this.value/1000)*E.tmax;render();};
+  document.getElementById('spd').onclick=function(){const s=[0.5,1,2,4];speed=s[(s.indexOf(speed)+1)%s.length];this.textContent=speed.toFixed(1)+'×';};
+  document.getElementById('reset').onclick=function(){V={zoom:1,panx:0,pany:0};render();};
+
+  // --- zoom (wheel, cursor-centred) & pan (drag) ---
+  function mouseCanvas(e){const r=bev.getBoundingClientRect();
+    return [(e.clientX-r.left)/r.width*bev.width, (e.clientY-r.top)/r.height*bev.height];}
+  bev.addEventListener('wheel',function(e){e.preventDefault();
+    const [mx,my]=mouseCanvas(e); const f=e.deltaY<0?1.12:1/1.12;
+    V.zoom*=f;
+    V.panx = mx - B.cx - (mx - B.cx - V.panx)*f;
+    V.pany = my - B.cy - (my - B.cy - V.pany)*f;
+    render();
+  },{passive:false});
+  let drag=null;
+  bev.addEventListener('mousedown',e=>{drag=mouseCanvas(e);bev.style.cursor='grabbing';});
+  window.addEventListener('mousemove',e=>{if(!drag)return;const [mx,my]=mouseCanvas(e);
+    V.panx+=mx-drag[0]; V.pany+=my-drag[1]; drag=[mx,my]; render();});
+  window.addEventListener('mouseup',()=>{drag=null;bev.style.cursor='';});
+  function loop(ts){if(!playing)return;const E=DATA.bags[curBag];
+    t+=(ts-lastTs)/1000*speed;lastTs=ts;
+    if(t>=E.tmax){t=E.tmax;playing=false;document.getElementById('play').textContent='▶';}
+    render();if(playing)requestAnimationFrame(loop);}
+
+  if(window.matchMedia&&window.matchMedia('(prefers-reduced-motion:reduce)').matches){/* no autoplay */}
+  sync();render();
+})();
+</script>

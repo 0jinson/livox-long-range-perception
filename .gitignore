@@ -1,0 +1,12 @@
+__pycache__/
+*.pyc
+out*/
+pp/
+figs*/
+dashboard.html
+dashboard_data.json
+viewer3d.html
+viewer3d_data*.json
+*.pth
+*.zip
+*.db3

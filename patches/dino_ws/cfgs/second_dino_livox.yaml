@@ -1,0 +1,76 @@
+# Memory-Efficient DINO for RTX 4070 Ti (12GB VRAM)
+# Standard DINO: ~15.4GB → Optimized: ~8-10GB
+
+CLASS_NAMES: ['Car', 'Pedestrian', 'Cyclist']
+
+DATA_CONFIG:
+    _BASE_CONFIG_: cfgs/dataset_configs/livox_dino_dataset.yaml
+
+MODEL:
+    NAME: SECONDNetDINO
+
+    VFE:
+        NAME: MeanVFE
+
+    BACKBONE_3D:
+        NAME: VoxelBackBone8x
+
+    MAP_TO_BEV:
+        NAME: HeightCompression
+        NUM_BEV_FEATURES: 256
+
+    BACKBONE_2D:
+        NAME: BaseBEVBackbone
+        LAYER_NUMS: [5, 5]
+        LAYER_STRIDES: [1, 2]
+        NUM_FILTERS: [128, 256]
+        UPSAMPLE_STRIDES: [1, 2]
+        NUM_UPSAMPLE_FILTERS: [256, 256]
+
+    # DINO Configuration (Memory-Optimized)
+    DINO:
+        PROJECTION_DIM: 65536       # Paper: 65536, reduced for memory
+        HIDDEN_DIM: 2048           # Paper spec
+        BOTTLENECK_DIM: 256
+        USE_BN: False              # BN-free
+        NORM_LAST_LAYER: True
+        EMA_BASE_MOMENTUM: 0.999
+        TEACHER_TEMP: 0.002        # Final
+        TEACHER_TEMP_WARMUP: 0.002  # Start
+        TEACHER_TEMP_WARMUP_EPOCHS: 30
+        STUDENT_TEMP: 0.1
+        CENTER_MOMENTUM: 0.99
+        FREEZE_BACKBONE_EPOCHS: 0
+
+# CRITICAL: Reduced Multi-Crop for Memory
+MULTI_CROP:
+    NUM_GLOBAL_VIEWS: 2
+    NUM_LOCAL_VIEWS: 2             # Reduced from 6!
+    LOCAL_CROP_SIZE: [15.0, 15.0, 4.0]
+    MIN_POINTS_PER_CROP: 50
+    DENSITY_SAMPLING: True
+    GROUND_REMOVAL: False   # export already removes ground (deployment parity)
+    GROUND_HEIGHT_THRESHOLD: -1.5
+
+# Memory-Efficient Optimization
+OPTIMIZATION:
+    BATCH_SIZE_PER_GPU: 3          # Physical batch
+    GRAD_ACCUM_STEPS: 16           # Effective batch = 4 * 16 = 64
+    NUM_EPOCHS: 100
+
+    OPTIMIZER: adam_onecycle
+    LR: 0.000125
+    WEIGHT_DECAY: 0.04
+    MOMENTUM: 0.9
+
+    MOMS: [0.95, 0.85]
+    PCT_START: 0.1
+    DIV_FACTOR: 10
+    DECAY_STEP_LIST: [60, 80]
+    LR_DECAY: 0.1
+    LR_CLIP: 0.0000001
+
+    LR_WARMUP: True
+    WARMUP_EPOCH: 10
+
+    GRAD_NORM_CLIP: 3.0

@@ -1,0 +1,95 @@
+Panels:
+  - Class: rviz_common/Displays
+    Name: Displays
+    Property Tree Widget:
+      Expanded: ~
+    Help Height: 0
+  - Class: rviz_common/Views
+    Name: Views
+    Expanded:
+      - /Current View1
+Visualization Manager:
+  Class: ""
+  Displays:
+    - Class: rviz_default_plugins/Grid
+      Name: Grid
+      Enabled: true
+      Color: 80; 90; 100
+      Cell Size: 2
+      Plane Cell Count: 30
+      Line Style:
+        Value: Lines
+      Reference Frame: <Fixed Frame>
+    - Class: rviz_default_plugins/PointCloud2
+      Name: Livox
+      Enabled: true
+      Topic:
+        Value: /livox/lidar
+        Depth: 5
+        Reliability Policy: Best Effort
+      Style: Flat Squares
+      Size (m): 0.04
+      Color Transformer: AxisColor
+      Axis: Z
+      Decay Time: 0
+    - Class: rviz_default_plugins/MarkerArray
+      Name: RAW detections
+      Enabled: true
+      Topic:
+        Value: /raw_detections
+        Depth: 5
+        Reliability Policy: Reliable
+    - Class: rviz_default_plugins/MarkerArray
+      Name: Tracks
+      Enabled: true
+      Topic:
+        Value: /lr_detections
+        Depth: 5
+        Reliability Policy: Reliable
+  Global Options:
+    Fixed Frame: livox_frame
+    Background Color: 20; 24; 30
+    Frame Rate: 30
+  Tools:
+    - Class: rviz_default_plugins/MoveCamera
+    - Class: rviz_default_plugins/Select
+  Views:
+    Current:
+      Class: rviz_default_plugins/Orbit
+      Name: Current View
+      Distance: 35
+      Pitch: 0.45
+      Yaw: 3.14
+      Focal Point:
+        X: 55
+        Y: 0
+        Z: 0
+      Near Clip Distance: 0.05
+    Saved:
+      - Class: rviz_default_plugins/Orbit
+        Name: FarTargets_55m
+        Distance: 35
+        Pitch: 0.45
+        Yaw: 3.14
+        Focal Point:
+          X: 55
+          Y: 0
+          Z: 0
+      - Class: rviz_default_plugins/Orbit
+        Name: Overview_Wide
+        Distance: 90
+        Pitch: 1.1
+        Yaw: 3.14
+        Focal Point:
+          X: 30
+          Y: 0
+          Z: 0
+      - Class: rviz_default_plugins/TopDownOrtho
+        Name: TopDown_BEV
+        Scale: 10
+        X: 30
+        Y: 0
+Window Geometry:
+  Height: 900
+  Width: 1400
+  Hide Left Dock: false
