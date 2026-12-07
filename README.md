@@ -35,4 +35,15 @@ see `eval/run_all.sh` for the entry point. Bags are read directly via sqlite3, s
 `rosbag2_py` is not required. Host-side analysis scripts need only numpy/scipy/
 matplotlib.
 
-Datasets, ground-truth files, and model weights are **not** included.
+## Models (`models/`)
+
+Lab-trained OpenPCDet checkpoints (pedestrian-focused, Livox Avia domain):
+
+| File | What |
+|---|---|
+| `second_KN.pth` | SECOND baseline (KITTI-trained, deployed 2nd-year model) |
+| `centerpoint_epoch80.pth` | CenterPoint (3rd-year model) |
+| `second_selftrain_ep12.pth` | SECOND fine-tuned via tracker-guided self-training on unlabeled far-range Livox data (final config; pairs with `eval/pcdet_pseudo_final.param.yaml`) |
+| `cfgs/` | matching OpenPCDet model configs (incl. the self-training fine-tune cfg) |
+
+Datasets and ground-truth files are **not** included.
