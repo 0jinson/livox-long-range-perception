@@ -8,5 +8,6 @@ dashboard_data.json
 viewer3d.html
 viewer3d_data*.json
 *.pth
+!models/*.pth
 *.zip
 *.db3
